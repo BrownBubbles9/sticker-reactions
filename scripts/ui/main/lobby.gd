@@ -574,6 +574,9 @@ func _on_net_message(d: Dictionary) -> void:
 				var nick := _clean_nick(d["nick"]) if d.get("nick") is String else ""
 				m._got_game_chat(nick if nick != "" else (m._remote_nick if m._remote_nick != "" else "Соперник"),
 					String(d["text"]).substr(0, Main.Social.TEXT_MAX))
+		"reaction":
+			if m.online_duel() and m.board != null:
+				m.board.net_receive(d)
 		"hero":
 			m._remote_hero = String(d.get("hero", ""))
 			m._remote_hero_received.emit()

@@ -23,17 +23,32 @@ const TrainRun = preload("res://scripts/train/train_run.gd")
 const TrainItems = preload("res://scripts/train/train_items.gd")
 const TrainEvents = preload("res://scripts/train/train_events.gd")
 const TrainWagons = preload("res://scripts/train/train_wagons.gd")
-static var REST_PICTURE: Texture2D = load("res://assets/bg/tree_fort.jpg")
-static var SHOP_PICTURE: Texture2D = load("res://assets/bg/fireflies.jpg")
-static var UPGRADE_PICTURE: Texture2D = load("res://assets/bg/giant_tree.jpg")
-static var LAND_PICTURE: Texture2D = load("res://assets/bg/earth.jpg")
-static var CARD_BACK: Texture2D = load("res://assets/cards/sharp/_back.res")
+static var REST_PICTURE: Texture2D = load("res://assets/bg/tree_fort.jpg") if ResourceLoader.exists("res://assets/bg/tree_fort.jpg") else null
+static var SHOP_PICTURE: Texture2D = load("res://assets/bg/fireflies.jpg") if ResourceLoader.exists("res://assets/bg/fireflies.jpg") else null
+static var UPGRADE_PICTURE: Texture2D = load("res://assets/bg/giant_tree.jpg") if ResourceLoader.exists("res://assets/bg/giant_tree.jpg") else null
+static var LAND_PICTURE: Texture2D = load("res://assets/bg/earth.jpg") if ResourceLoader.exists("res://assets/bg/earth.jpg") else null
+static var CARD_BACK: Texture2D = load("res://assets/cards/sharp/_back.res") if ResourceLoader.exists("res://assets/cards/sharp/_back.res") else null
 # The train and the doors of Adventure Time's «Dungeon Train» (art_src/train/make_svg.py).
-static var WAGON: Texture2D = load("res://assets/run/wagon.png")
-static var WAGON_BOSS: Texture2D = load("res://assets/run/wagon_boss.png")
-static var DOOR_FRAME: Texture2D = load("res://assets/run/door_frame.png")
-static var DOOR_LEAF: Texture2D = load("res://assets/run/door_leaf.png")
-static var DOOR_ROOM: Texture2D = load("res://assets/run/door_room.png")
+static var WAGON: Texture2D = load("res://assets/run/wagon.png") if ResourceLoader.exists("res://assets/run/wagon.png") else null
+static var WAGON_BOSS: Texture2D = load("res://assets/run/wagon_boss.png") if ResourceLoader.exists("res://assets/run/wagon_boss.png") else null
+static var DOOR_FRAME: Texture2D = load("res://assets/run/door_frame.png") if ResourceLoader.exists("res://assets/run/door_frame.png") else null
+static var DOOR_LEAF: Texture2D = load("res://assets/run/door_leaf.png") if ResourceLoader.exists("res://assets/run/door_leaf.png") else null
+static var DOOR_ROOM: Texture2D = load("res://assets/run/door_room.png") if ResourceLoader.exists("res://assets/run/door_room.png") else null
+
+
+static func refresh_external_assets() -> void:
+	REST_PICTURE = load("res://assets/bg/tree_fort.jpg")
+	SHOP_PICTURE = load("res://assets/bg/fireflies.jpg")
+	UPGRADE_PICTURE = load("res://assets/bg/giant_tree.jpg")
+	LAND_PICTURE = load("res://assets/bg/earth.jpg")
+	CARD_BACK = load("res://assets/cards/sharp/_back.res")
+	WAGON = load("res://assets/run/wagon.png")
+	WAGON_BOSS = load("res://assets/run/wagon_boss.png")
+	DOOR_FRAME = load("res://assets/run/door_frame.png")
+	DOOR_LEAF = load("res://assets/run/door_leaf.png")
+	DOOR_ROOM = load("res://assets/run/door_room.png")
+
+
 const INK := Color(0.11, 0.18, 0.1)
 const GOLD := Color(1.0, 0.86, 0.35)
 const LEVEL_COLOR := Color(0.55, 0.88, 1.0)

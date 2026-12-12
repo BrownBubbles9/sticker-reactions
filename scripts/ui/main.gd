@@ -215,6 +215,8 @@ func _install_key_nav() -> void:
 
 
 func _ready() -> void:
+	Board.refresh_external_assets()
+	RunScreen.refresh_external_assets()
 	UI.add_font_fallback()
 	BugReport.install()
 	_install_key_nav()
@@ -829,6 +831,11 @@ func show_settings() -> void:
 	var backs := WoodUI.button("Рубашка карт", UI.PURPLE, 24, bsize)
 	backs.pressed.connect(_pick_card_back)
 	left.add_child(backs)
+	var reactions := WoodUI.button("Реакции в бою", UI.PURPLE, 24, bsize)
+	reactions.pressed.connect(func():
+		_close_overlay(root)
+		show_reaction_settings())
+	left.add_child(reactions)
 	var zoom := WoodUI.button(_zoom_text(), UI.BLUE, 24, bsize)
 	zoom.pressed.connect(func():
 		ui_zoom = zooms()[(zooms().find(ui_zoom) + 1) % zooms().size()]
@@ -889,6 +896,73 @@ func show_settings() -> void:
 	if not phone_layout:
 		close.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 		v.add_child(close)
+	_pop_in(v)
+
+
+func show_reaction_settings() -> void:
+	var root := _overlay_root(Color(0.02, 0.01, 0.05, 0.8))
+	var center := FitCenter.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	root.add_child(center)
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", _panel_box())
+	center.add_child(panel)
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 12)
+	panel.add_child(v)
+	var back := WoodUI.button("Назад", UI.GREEN, 28, Vector2(220, 60))
+	back.pressed.connect(func():
+		_close_overlay(root)
+		show_settings())
+	if phone_layout:
+		v.add_child(_phone_header("Реакции в бою", back))
+	else:
+		v.add_child(_title("Реакции в бою"))
+	var hint := WoodUI.label("Нажмите, чтобы включить или выключить", 22, UI.CREAM, 4)
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	v.add_child(hint)
+	var grid := GridContainer.new()
+	grid.columns = 5
+	grid.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	grid.add_theme_constant_override("h_separation", 10)
+	grid.add_theme_constant_override("v_separation", 10)
+	v.add_child(grid)
+	var disabled := Board.disabled_reactions()
+	var emoji_font := SystemFont.new()
+	emoji_font.font_names = PackedStringArray(["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"])
+	var cell := maxf(72.0, Phone.TOUCH) if phone_layout else 100.0
+	for reaction_id: String in Board.REACTION_IDS:
+		var button := Board.make_reaction_button(reaction_id, cell, emoji_font)
+		var mark := WoodUI.label("", 22, Color.WHITE, 4)
+		mark.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		mark.position = Vector2(cell - 32, 0)
+		mark.size = Vector2(28, 32)
+		mark.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		button.add_child(mark)
+		var update := func():
+			var active := not disabled.has(reaction_id)
+			mark.text = "✓" if active else "×"
+			mark.label_settings.font_color = Color(0.55, 1.0, 0.45) if active else Color(1.0, 0.45, 0.4)
+			button.modulate = Color.WHITE if active else Color(0.55, 0.55, 0.55)
+			button.tooltip_text = "Включено" if active else "Выключено"
+		update.call()
+		button.pressed.connect(func():
+			var next := disabled.duplicate()
+			if next.has(reaction_id):
+				next.erase(reaction_id)
+			else:
+				next.append(reaction_id)
+			if Board.save_disabled_reactions(next) != OK:
+				social_ui.toast("Не удалось сохранить реакции", [], 3.0)
+				return
+			disabled.assign(next)
+			update.call()
+			if board != null:
+				board.refresh_reaction_settings())
+		grid.add_child(button)
+	if not phone_layout:
+		back.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		v.add_child(back)
 	_pop_in(v)
 
 

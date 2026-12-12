@@ -44,10 +44,17 @@ const LANES := 4
 # on the decks drawn on it and the discard piles in the dashed frames next to them.
 # The positions below are the playmat's own, measured on the picture, put through
 # MAT_ORIGIN + MAT_SCALE * point.
-static var PLAYMAT: Texture2D = load("res://assets/ui/playmat.webp")
+static var PLAYMAT: Texture2D = load("res://assets/ui/playmat.webp") if ResourceLoader.exists("res://assets/ui/playmat.webp") else null
 ## The phone's playmat: the top deck and discard frame drawn lower (tools/make_phone_mat.py),
 ## so the close view (PHONE_FOCUS) shows both rows of piles over the whole height.
-static var PLAYMAT_PHONE: Texture2D = load("res://assets/ui/playmat_phone.webp")
+static var PLAYMAT_PHONE: Texture2D = load("res://assets/ui/playmat_phone.webp") if ResourceLoader.exists("res://assets/ui/playmat_phone.webp") else null
+
+
+static func refresh_external_assets() -> void:
+	PLAYMAT = load("res://assets/ui/playmat.webp")
+	PLAYMAT_PHONE = load("res://assets/ui/playmat_phone.webp")
+
+
 const MAT_SCALE := 0.88
 const PHONE_TOP_DY := 155.0 * MAT_SCALE
 const MAT_ORIGIN := Vector2(-13.76, -15.68)
@@ -102,6 +109,14 @@ const P_HAND_CARD_MIN := 182         # the least height of a card in the open ha
 const P_HAND_Y := 1010.0
 const UNDO_W := 58.0                # the undo button right of the draw button
 const UNDO_GAP := 10.0
+const REACTION_EMOJI := {"like": "👍", "love": "❤️", "laugh": "😂", "wow": "😮", "sad": "😢"}
+const REACTION_IDS := ["like", "love", "laugh", "wow", "sad"]
+const REACTION_STICKERS := {} # This public fork ships no sticker artwork.
+const REACTION_STICKER_FPS := 30.0
+const REACTION_STICKER_PATH := "res://assets/reactions/%s/frame_%03d.png"
+const REACTION_SETTINGS_PATH := "user://settings.cfg"
+const REACTION_COOLDOWN_MS := 800
+const REACTION_DURATION := 3.0
 ## 2 на 2: the table of the rulebook, no playmat. A square: the viewer sits at its bottom side,
 ## the teammate at the top, the opponents left and right. Each lane runs across a corner, so the
 ## two spots of a lane mirror each other over a diagonal of the square. As players lay it out on
@@ -303,6 +318,17 @@ var _replay_running := false
 var _seek_to := -1              # a jump the playback makes once the current step is played
 var turns_button: Button
 var chat_button: Button
+var reaction_button: Button
+var _reaction_button_icon: Button
+var reaction_picker: PanelContainer
+var _reaction_grid: GridContainer
+var _reaction_sticker_icons: Dictionary = {}
+var _disabled_reactions: Array = []
+var _reaction_font: Font
+var _sticker_frames: Dictionary = {}
+var _reaction_views: Dictionary = {}
+var _reaction_last_send_ms := -1000000
+var _reaction_last_receive_ms := -1000000
 var _chat_unread := 0
 var _concede_wanted := false      # на троих online: this PC's player gives up as soon as it is their turn
 var _stats_tip: Control = null   # «Бесконечный поезд»: the hero stats under the mouse
@@ -643,7 +669,9 @@ func enable_net(net_node, seat: int, turn_seconds := 0, undo := false) -> void:
 	hide_hands = false
 	for key in hero_ui:
 		hero_ui[key]["side"] = -1    # refresh names with the "(ты)" tag
+	_refresh_reaction_visibility()
 	sync()
+	_update_hud()
 
 
 func is_online() -> bool:
@@ -809,12 +837,161 @@ func flash_note(text: String) -> void:
 
 ## Feeds a "cmd" or "choice" message from the other player.
 func net_receive(data: Dictionary) -> void:
-	match data["t"]:
+	match data.get("t", ""):
 		"cmd":
 			_net_cmds.append(data)
 		"choice":
 			_net_choices.append([data.get("r"), data.get("s", 0)])
 			_net_choice_arrived.emit()
+		"reaction":
+			var reaction_id = data.get("id", "")
+			if not (reaction_id is String and REACTION_IDS.has(reaction_id)) or not _can_receive_reaction():
+				return
+			var now := Time.get_ticks_msec()
+			if now - _reaction_last_receive_ms < REACTION_COOLDOWN_MS:
+				return
+			if REACTION_STICKERS.has(reaction_id) and not _load_sticker_frames(reaction_id):
+				return
+			_reaction_last_receive_ms = now
+			_show_reaction(reaction_id, 1 - local_player)
+
+
+func _reaction_room_open() -> bool:
+	var online_duel: bool = net != null and not net.team
+	var vs_bot: bool = net == null and ai_agent != null and not ai_vs_ai
+	return (online_duel or vs_bot) and game != null and game.players.size() == 2 \
+		and local_player in [0, 1] and replay_steps == null and not live_replay and game.phase != "over"
+
+
+func _can_send_reaction() -> bool:
+	return _reaction_room_open() and (net == null or net.active)
+
+
+func _can_receive_reaction() -> bool:
+	return net != null and _reaction_room_open() and net.active and local_player in [0, 1]
+
+
+static func disabled_reactions() -> Array:
+	var cfg := ConfigFile.new()
+	var err := cfg.load(REACTION_SETTINGS_PATH)
+	if err != OK:
+		if err != ERR_FILE_NOT_FOUND:
+			push_error("Could not load reaction settings: %s" % error_string(err))
+		return []
+	var disabled = cfg.get_value("reactions", "disabled", [])
+	if not disabled is Array and not disabled is PackedStringArray:
+		push_error("Invalid disabled reactions setting")
+		return []
+	return Array(disabled)
+
+
+static func save_disabled_reactions(disabled: Array) -> Error:
+	var cfg := ConfigFile.new()
+	var err := cfg.load(REACTION_SETTINGS_PATH)
+	if err != OK and err != ERR_FILE_NOT_FOUND:
+		push_error("Could not load reaction settings: %s" % error_string(err))
+		return err
+	cfg.set_value("reactions", "disabled", disabled)
+	err = cfg.save(REACTION_SETTINGS_PATH)
+	if err != OK:
+		push_error("Could not save reaction settings: %s" % error_string(err))
+	return err
+
+
+func refresh_reaction_settings() -> void:
+	_disabled_reactions = disabled_reactions()
+	for button: Button in _reaction_grid.get_children():
+		button.visible = not _disabled_reactions.has(button.get_meta("reaction_id"))
+	_layout_reaction_picker(_ph)
+	_refresh_reaction_visibility()
+	_place_reaction_picker()
+
+
+func _refresh_reaction_visibility() -> void:
+	var visible := _reaction_room_open() and _reaction_grid.get_children().any(
+		func(button: Button): return button.visible)
+	if reaction_button.visible != visible:
+		reaction_button.visible = visible
+		if not visible:
+			reaction_picker.hide()
+		_layout_column(_ph)
+		for control in _column:
+			control.position.x = float(control.get_meta("base_x")) + _side
+		_place_reaction_displays()
+		_place_reaction_picker()
+	reaction_button.disabled = not visible or (net != null and not net.active)
+	_reaction_button_icon.disabled = reaction_button.disabled
+
+
+func _send_reaction(reaction_id: String) -> void:
+	if not REACTION_IDS.has(reaction_id) or _disabled_reactions.has(reaction_id) or not _can_send_reaction():
+		return
+	var now := Time.get_ticks_msec()
+	if now - _reaction_last_send_ms < REACTION_COOLDOWN_MS:
+		return
+	if REACTION_STICKERS.has(reaction_id) and not _load_sticker_frames(reaction_id):
+		return
+	_reaction_last_send_ms = now
+	reaction_picker.hide()
+	if net != null:
+		net.send({"t": "reaction", "id": reaction_id})
+	_show_reaction(reaction_id, local_player)
+
+
+func _load_sticker_frames(sticker_id: String) -> bool:
+	if _sticker_frames.has(sticker_id):
+		return true
+	var frames: Array[Texture2D] = []
+	for frame in REACTION_STICKERS[sticker_id]:
+		var path := REACTION_STICKER_PATH % [sticker_id, frame]
+		var texture := load(path) as Texture2D
+		if texture == null:
+			push_error("Missing reaction sticker frame: %s" % path)
+			return false
+		frames.append(texture)
+	_sticker_frames[sticker_id] = frames
+	return true
+
+
+func _show_reaction(reaction_id: String, seat: int) -> void:
+	var key := "bottom" if seat == local_player else "top"
+	var view: Dictionary = _reaction_views[key]
+	var is_sticker := REACTION_STICKERS.has(reaction_id)
+	view["sticker"] = reaction_id if is_sticker else ""
+	_place_reaction_displays()
+	view["label"].visible = not is_sticker
+	view["image"].visible = is_sticker
+	view["panel"].visible = true
+	view["panel"].modulate = Color.WHITE
+	view["frame"] = 0
+	view["elapsed"] = 0.0
+	view["remaining"] = REACTION_DURATION
+	if is_sticker:
+		view["image"].texture = _sticker_frames[reaction_id][0]
+	else:
+		view["label"].text = REACTION_EMOJI[reaction_id]
+
+
+func _tick_reactions(delta: float) -> void:
+	for key in _reaction_views:
+		var view: Dictionary = _reaction_views[key]
+		if not view["panel"].visible:
+			continue
+		view["remaining"] = float(view["remaining"]) - delta
+		if view["remaining"] <= 0.0:
+			view["panel"].visible = false
+			continue
+		if view["sticker"] != "":
+			var frames: Array = _sticker_frames[view["sticker"]]
+			var fps := 10.0 if view["sticker"] == "sticker_00" else REACTION_STICKER_FPS
+			view["elapsed"] = float(view["elapsed"]) + delta
+			while view["elapsed"] >= 1.0 / fps:
+				view["elapsed"] = float(view["elapsed"]) - 1.0 / fps
+				view["frame"] = (int(view["frame"]) + 1) % frames.size()
+				view["image"].texture = frames[view["frame"]]
+		if view["panel"].visible:
+			var alpha := minf(1.0, float(view["remaining"]) / 0.25)
+			view["panel"].modulate = Color(1.0, 1.0, 1.0, alpha)
 
 
 ## The fields every command needs, and their kind (anything else in it is not read).
@@ -1092,6 +1269,8 @@ func _apply_room() -> void:
 	if sb_panel != null:
 		sb_panel.place(Vector2(8.0 - _side_req, 8.0), _ph)      # at the screen's edge, the round tables too
 	sync()
+	_place_reaction_displays()
+	_place_reaction_picker()
 
 
 ## The right column for a phone (`ph`) or a PC: on a phone it is wider and its buttons a finger
@@ -1113,7 +1292,11 @@ func _layout_column(ph: bool) -> void:
 	var undo_arrow: Control = undo_button.get_child(0)
 	undo_arrow.position = Vector2(UNDO_W * 0.5, 25)
 	undo_arrow.scale = Vector2.ONE
+	_layout_reaction_picker(ph)
 	if not ph:
+		_place_reaction_button(ph)
+		_place_reaction_displays()
+		_place_reaction_picker()
 		return
 	var rows := P_PANEL_H + 18.0          # the first row under the top hero panel
 	var place := func(c: Control, x: float, y: float, w: float, h: float):
@@ -1145,8 +1328,9 @@ func _layout_column(ph: bool) -> void:
 	rows += 40.0                          # the line of the turn's stage
 	# Row 2: the main button; row 3: the draw button and undo (or the turns of a replay).
 	var y2 := rows + P_ROW + P_GAP
+	main_button.custom_minimum_size = Vector2(P_W, P_ROW)
+	_fit_button(main_button, P_W, 40, P_FONT)
 	place.call(main_button, P_X, y2, P_W, P_ROW)
-	main_button.add_theme_font_size_override("font_size", 40)
 	var y3 := y2 + P_ROW + P_GAP
 	place.call(draw_button, P_X, y3, P_W - P_ROW - P_GAP, P_ROW)
 	draw_button.add_theme_font_size_override("font_size", 30)
@@ -1177,6 +1361,9 @@ func _layout_column(ph: bool) -> void:
 	for b: Button in [_mulligan_keep, mulligan_change, _arrange_button]:
 		b.custom_minimum_size = Vector2(300, P_ROW)
 		b.add_theme_font_size_override("font_size", 36)
+	_place_reaction_button(ph)
+	_place_reaction_displays()
+	_place_reaction_picker()
 
 
 ## A phone: a hero panel of a game for two with big texts: a smaller hero card, the name, the
@@ -1369,6 +1556,7 @@ func _build_hud() -> void:
 			bubble.draw_string(WoodUI.BOLD, Vector2(35, 15), str(mini(_chat_unread, 9)), HORIZONTAL_ALIGNMENT_CENTER, 18, 16, Color.WHITE))
 	chat_button.add_child(bubble)
 	hud.add_child(chat_button)
+	_build_reaction_ui()
 	_build_spectators()
 	phase_label = WoodUI.label_fixed("", 18, UI.CREAM, 6, UI.UI_FONT)
 	phase_label.position = Vector2(HUD_X + 2, 296)
@@ -1562,6 +1750,186 @@ func _build_hud() -> void:
 		if ch is Control and ch.position.x >= HUD_X - 13.0:
 			ch.set_meta("base_x", ch.position.x)
 			_column.append(ch)
+
+
+static func make_reaction_button(reaction_id: String, cell: float, emoji_font: Font) -> Button:
+	var button := WoodUI.button_fixed("", UI.BLUE, 30, Vector2.ONE * cell)
+	button.custom_minimum_size = Vector2.ONE * cell
+	button.set_meta("reaction_id", reaction_id)
+	if REACTION_STICKERS.has(reaction_id):
+		button.tooltip_text = "Стикер"
+		var icon := TextureRect.new()
+		icon.name = "StickerIcon"
+		var icon_path := REACTION_STICKER_PATH % [reaction_id, 0]
+		icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		icon.texture = load(icon_path) as Texture2D
+		if icon.texture == null:
+			push_error("Missing reaction sticker icon: %s" % icon_path)
+		icon.position = Vector2.ONE * cell * 0.12
+		icon.size = Vector2.ONE * cell * 0.76
+		icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		button.add_child(icon)
+	else:
+		button.text = REACTION_EMOJI[reaction_id]
+		button.add_theme_font_override("font", emoji_font)
+		button.add_theme_font_size_override("font_size", roundi(cell * 0.56))
+	return button
+
+
+func _build_reaction_ui() -> void:
+	var emoji_font := SystemFont.new()
+	emoji_font.font_names = PackedStringArray(["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"])
+	_reaction_font = emoji_font
+
+	reaction_button = Button.new()
+	reaction_button.focus_mode = Control.FOCUS_NONE
+	reaction_button.position = Vector2(HUD_X + HUD_W - 172.0, 246)
+	for state in ["normal", "hover", "pressed", "disabled", "focus"]:
+		reaction_button.add_theme_stylebox_override(state, StyleBoxEmpty.new())
+	reaction_button.tooltip_text = "Реакции"
+	reaction_button.visible = false
+	reaction_button.z_index = 260
+	reaction_button.pressed.connect(func():
+		reaction_picker.visible = not reaction_picker.visible
+		if reaction_picker.visible:
+			# GUI input follows scene order, not z_index.
+			hud.move_child(reaction_picker, -1)
+			_place_reaction_picker())
+	hud.add_child(reaction_button)
+	_reaction_button_icon = WoodUI.button("☺", UI.BLUE, 28, Vector2(44, 44), false)
+	_reaction_button_icon.add_theme_font_override("font", _reaction_font)
+	_reaction_button_icon.add_theme_font_size_override("font_size", 24)
+	for state in ["normal", "hover", "pressed", "disabled"]:
+		var style := _reaction_button_icon.get_theme_stylebox(state)
+		style.content_margin_left = 4
+		style.content_margin_right = 4
+	_reaction_button_icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_reaction_button_icon.set_meta("phone_small", true)
+	reaction_button.add_child(_reaction_button_icon)
+
+	reaction_picker = PanelContainer.new()
+	reaction_picker.position = Vector2(HUD_X + HUD_W - 250.0, 306)
+	reaction_picker.size = Vector2(220, 146)
+	reaction_picker.custom_minimum_size = reaction_picker.size
+	reaction_picker.add_theme_stylebox_override("panel", _padded(WoodUI.plate(UI.PURPLE, 3, 8, 12), 8, 8))
+	reaction_picker.mouse_filter = Control.MOUSE_FILTER_STOP
+	reaction_picker.visible = false
+	reaction_picker.z_index = 320
+	_reaction_grid = GridContainer.new()
+	_reaction_grid.columns = 3
+	_reaction_grid.add_theme_constant_override("h_separation", 8)
+	_reaction_grid.add_theme_constant_override("v_separation", 8)
+	_reaction_grid.custom_minimum_size = Vector2(196, 128)
+	for reaction_id in REACTION_IDS:
+		var button := make_reaction_button(reaction_id, 60.0, _reaction_font)
+		if REACTION_STICKERS.has(reaction_id):
+			_reaction_sticker_icons[reaction_id] = button.get_node("StickerIcon")
+		button.pressed.connect(_send_reaction.bind(reaction_id))
+		_reaction_grid.add_child(button)
+	reaction_picker.add_child(_reaction_grid)
+	hud.add_child(reaction_picker)
+	_disabled_reactions = disabled_reactions()
+	for button: Button in _reaction_grid.get_children():
+		button.visible = not _disabled_reactions.has(button.get_meta("reaction_id"))
+
+	for key in ["top", "bottom"]:
+		var panel := Control.new()
+		panel.size = Vector2(112, 112)
+		panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		panel.z_index = 300
+		panel.visible = false
+		hud.add_child(panel)
+		var image := TextureRect.new()
+		image.set_anchors_preset(Control.PRESET_FULL_RECT)
+		image.offset_left = 5
+		image.offset_top = 5
+		image.offset_right = -5
+		image.offset_bottom = -5
+		image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		image.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		image.visible = false
+		panel.add_child(image)
+		var label := Label.new()
+		label.set_anchors_preset(Control.PRESET_FULL_RECT)
+		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		label.add_theme_font_override("font", _reaction_font)
+		label.add_theme_font_size_override("font_size", 68)
+		label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		panel.add_child(label)
+		_reaction_views[key] = {"panel": panel, "image": image, "label": label, "remaining": 0.0,
+			"frame": 0, "elapsed": 0.0, "sticker": ""}
+	_place_reaction_displays()
+	_place_reaction_picker()
+
+
+func _layout_reaction_picker(ph: bool) -> void:
+	if reaction_picker == null or _reaction_grid == null:
+		return
+	var cell := 112.0 if ph else 60.0
+	var spacing := 8.0
+	var count := 0
+	for button: Button in _reaction_grid.get_children():
+		if button.visible:
+			count += 1
+	var rows := maxi(1, ceili(float(count) / 3.0))
+	var grid_size := Vector2(cell * 3.0 + spacing * 2.0, cell * rows + spacing * (rows - 1))
+	_reaction_grid.custom_minimum_size = grid_size
+	reaction_picker.custom_minimum_size = grid_size + Vector2(16.0, 16.0)
+	for button: Button in _reaction_grid.get_children():
+		button.custom_minimum_size = Vector2.ONE * cell
+		button.size = Vector2.ONE * cell
+		if button.text != "":
+			button.add_theme_font_size_override("font_size", 64 if ph else 34)
+	for icon: TextureRect in _reaction_sticker_icons.values():
+		var inset := cell * 0.12
+		icon.position = Vector2.ONE * inset
+		icon.size = Vector2.ONE * (cell - inset * 2.0)
+	reaction_picker.reset_size()
+
+
+func _place_reaction_button(ph: bool) -> void:
+	# Keep a finger-sized hit target without covering the counts with the visible button.
+	var side := P_ROW if ph else 52.0
+	reaction_button.custom_minimum_size = Vector2.ONE * side
+	reaction_button.size = Vector2.ONE * side
+	_reaction_button_icon.position = Vector2.ONE * (side - 44.0)
+	_reaction_button_icon.size = Vector2(44, 44)
+	if not reaction_button.visible:
+		return
+	var panel: Control = hero_ui["bottom"]["panel"]
+	reaction_button.position = panel.position + panel.size - Vector2.ONE * (side + 4.0)
+	reaction_button.set_meta("base_x", reaction_button.position.x)
+
+
+func _place_reaction_displays() -> void:
+	if hero_ui.is_empty():
+		return
+	for key in _reaction_views:
+		var panel: Control = hero_ui[key]["panel"]
+		var view: Dictionary = _reaction_views[key]
+		var display: Control = view["panel"]
+		var display_scale := (2.0 if _ph else 4.0) if view["sticker"] != "" else 1.0
+		display.size = Vector2.ONE * 112.0 * display_scale
+		var image: TextureRect = view["image"]
+		image.offset_left = 5.0 * display_scale
+		image.offset_top = 5.0 * display_scale
+		image.offset_right = -5.0 * display_scale
+		image.offset_bottom = -5.0 * display_scale
+		display.position = Vector2(panel.position.x - display.size.x - 10.0,
+			clampf(panel.position.y + (panel.size.y - display.size.y) * 0.5, 0.0, size.y - display.size.y))
+
+
+func _place_reaction_picker() -> void:
+	if reaction_picker == null or reaction_button == null:
+		return
+	var left_bound := (P_X if _ph else HUD_X) + _side
+	var width := reaction_picker.size.x
+	var x := maxf(left_bound, reaction_button.position.x + reaction_button.size.x - width)
+	reaction_picker.position = Vector2(x, reaction_button.position.y - reaction_picker.size.y - 8.0)
+	reaction_picker.set_meta("base_x", x - _side)
 
 
 ## Right of the playmat, top and bottom: the hero card, the name, hit points and piles beside it.
@@ -2145,6 +2513,7 @@ func refresh_back() -> void:
 func _update_hud() -> void:
 	if game == null:
 		return
+	_refresh_reaction_visibility()
 	for key in ["top", "bottom"]:
 		if teams and not (tri and key == "bottom"):
 			_update_team_panel(key)
@@ -2188,9 +2557,11 @@ func _update_hud() -> void:
 	var tp = game.players[game.turn_player]
 	turn_label.text = "Ход %d · %s" % [maxi(game.turn_number, 1), tp.name]
 	if _ph:
-		_fit_font(turn_label, P_W - P_ROW - P_GAP, 36, P_FONT)
+		var turn_width := P_W - P_ROW - P_GAP
+		_fit_font(turn_label, turn_width, 36, P_FONT)
 	else:
-		_fit_font(turn_label, HUD_W - (122.0 if chat_button.visible else 62.0), 32, 18)
+		var reserved := 62.0 + (60.0 if chat_button.visible else 0.0)
+		_fit_font(turn_label, HUD_W - reserved, 32, 18)
 	turn_label.label_settings.font_color = UI.hero_color(tp.hero)
 	match game.phase:
 		"setup":
@@ -2277,6 +2648,8 @@ func _update_hud() -> void:
 
 ## A phone: the rows of the right column under the main button that come and go (_layout_column).
 func _phone_hud() -> void:
+	_fit_button(main_button, P_W, 40, P_FONT)
+	main_button.size = Vector2(P_W, P_ROW)
 	if sandbox != null:
 		undo_button.visible = true
 	var y3 := draw_button.position.y
@@ -2825,6 +3198,8 @@ func _show_preview() -> void:
 func _process(delta: float) -> void:
 	_time += delta
 	CardView.poll_prefetch()
+	_refresh_reaction_visibility()
+	_tick_reactions(delta)
 	if _shake > 0.0:
 		_shake = maxf(_shake - delta * 2.5, 0.0)
 		world.position = _pan + Vector2(randf_range(-1, 1), randf_range(-1, 1)) * _shake * 16.0
