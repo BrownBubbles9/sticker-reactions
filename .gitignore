@@ -11,6 +11,14 @@ export_presets.cfg
 # Pictures, music and sounds come from an installed game (README)
 /assets/*
 !/assets/fonts/
+!/assets/reactions/
+/assets/reactions/*
+!/assets/reactions/sticker_scythe/
+!/assets/reactions/sticker_scythe/*.png
+!/assets/reactions/sticker_scythe/*.png.import
+!/assets/reactions/sticker_wave/
+!/assets/reactions/sticker_wave/*.png
+!/assets/reactions/sticker_wave/*.png.import
 /card_backs/
 /icon/
 game_path.txt

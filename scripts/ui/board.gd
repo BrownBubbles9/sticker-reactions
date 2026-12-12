@@ -110,8 +110,11 @@ const P_HAND_Y := 1010.0
 const UNDO_W := 58.0                # the undo button right of the draw button
 const UNDO_GAP := 10.0
 const REACTION_EMOJI := {"like": "👍", "love": "❤️", "laugh": "😂", "wow": "😮", "sad": "😢"}
-const REACTION_IDS := ["like", "love", "laugh", "wow", "sad"]
-const REACTION_STICKERS := {} # This public fork ships no sticker artwork.
+const REACTION_IDS := ["like", "love", "laugh", "wow", "sad", "sticker", "sticker_0", "sticker_2", "sticker_4", "sticker_5",
+	"sticker_00", "sticker_6", "sticker_7", "sticker_8", "sticker_9", "sticker_10", "sticker_12", "sticker_13", "sticker_13b", "sticker_14", "sticker_scythe", "sticker_wave"]
+const REACTION_STICKERS := {"sticker": 35, "sticker_0": 58, "sticker_2": 46, "sticker_4": 65, "sticker_5": 84,
+	"sticker_00": 30, "sticker_6": 30, "sticker_7": 70, "sticker_8": 90, "sticker_9": 37,
+	"sticker_10": 50, "sticker_12": 50, "sticker_13": 63, "sticker_13b": 17, "sticker_14": 62, "sticker_scythe": 1, "sticker_wave": 24}
 const REACTION_STICKER_FPS := 30.0
 const REACTION_STICKER_PATH := "res://assets/reactions/%s/frame_%03d.png"
 const REACTION_SETTINGS_PATH := "user://settings.cfg"
@@ -847,6 +850,9 @@ func net_receive(data: Dictionary) -> void:
 			var reaction_id = data.get("id", "")
 			if not (reaction_id is String and REACTION_IDS.has(reaction_id)) or not _can_receive_reaction():
 				return
+			if REACTION_STICKERS.has(reaction_id) and not sticker_frames_available(reaction_id):
+				push_warning("Received reaction without local sticker frames: %s" % reaction_id)
+				return
 			var now := Time.get_ticks_msec()
 			if now - _reaction_last_receive_ms < REACTION_COOLDOWN_MS:
 				return
@@ -869,6 +875,32 @@ func _can_send_reaction() -> bool:
 
 func _can_receive_reaction() -> bool:
 	return net != null and _reaction_room_open() and net.active and local_player in [0, 1]
+
+
+static func sticker_frame_path(sticker_id: String, frame: int) -> String:
+	var source_frame := frame * 3 if sticker_id == "sticker_00" else frame
+	return REACTION_STICKER_PATH % [sticker_id, source_frame]
+
+
+static func sticker_frames_available(sticker_id: String) -> bool:
+	if not REACTION_STICKERS.has(sticker_id):
+		return false
+	if not ResourceLoader.exists(sticker_frame_path(sticker_id, 0), "Texture2D"):
+		return false
+	for frame: int in REACTION_STICKERS[sticker_id]:
+		var path := sticker_frame_path(sticker_id, frame)
+		if not ResourceLoader.exists(path, "Texture2D"):
+			push_warning("Incomplete sticker %s: missing %s" % [sticker_id, path])
+			return false
+	return true
+
+
+static func available_reaction_ids() -> Array:
+	var result := []
+	for reaction_id: String in REACTION_IDS:
+		if not REACTION_STICKERS.has(reaction_id) or sticker_frames_available(reaction_id):
+			result.append(reaction_id)
+	return result
 
 
 static func disabled_reactions() -> Array:
@@ -926,6 +958,9 @@ func _refresh_reaction_visibility() -> void:
 func _send_reaction(reaction_id: String) -> void:
 	if not REACTION_IDS.has(reaction_id) or _disabled_reactions.has(reaction_id) or not _can_send_reaction():
 		return
+	if REACTION_STICKERS.has(reaction_id) and not sticker_frames_available(reaction_id):
+		push_warning("Cannot send reaction without local sticker frames: %s" % reaction_id)
+		return
 	var now := Time.get_ticks_msec()
 	if now - _reaction_last_send_ms < REACTION_COOLDOWN_MS:
 		return
@@ -943,7 +978,7 @@ func _load_sticker_frames(sticker_id: String) -> bool:
 		return true
 	var frames: Array[Texture2D] = []
 	for frame in REACTION_STICKERS[sticker_id]:
-		var path := REACTION_STICKER_PATH % [sticker_id, frame]
+		var path := sticker_frame_path(sticker_id, frame)
 		var texture := load(path) as Texture2D
 		if texture == null:
 			push_error("Missing reaction sticker frame: %s" % path)
@@ -966,6 +1001,9 @@ func _show_reaction(reaction_id: String, seat: int) -> void:
 	view["frame"] = 0
 	view["elapsed"] = 0.0
 	view["remaining"] = REACTION_DURATION
+	var image: TextureRect = view["image"]
+	image.rotation = 0.0
+	image.scale = Vector2.ONE * (0.8 if reaction_id == "sticker_scythe" else 1.0)
 	if is_sticker:
 		view["image"].texture = _sticker_frames[reaction_id][0]
 	else:
@@ -989,6 +1027,9 @@ func _tick_reactions(delta: float) -> void:
 				view["elapsed"] = float(view["elapsed"]) - 1.0 / fps
 				view["frame"] = (int(view["frame"]) + 1) % frames.size()
 				view["image"].texture = frames[view["frame"]]
+			if view["sticker"] == "sticker_scythe":
+				var image: TextureRect = view["image"]
+				image.rotation = deg_to_rad(32.0) * sin((REACTION_DURATION - float(view["remaining"])) * TAU * 1.25)
 		if view["panel"].visible:
 			var alpha := minf(1.0, float(view["remaining"]) / 0.25)
 			view["panel"].modulate = Color(1.0, 1.0, 1.0, alpha)
@@ -1821,7 +1862,7 @@ func _build_reaction_ui() -> void:
 	_reaction_grid.add_theme_constant_override("h_separation", 8)
 	_reaction_grid.add_theme_constant_override("v_separation", 8)
 	_reaction_grid.custom_minimum_size = Vector2(196, 128)
-	for reaction_id in REACTION_IDS:
+	for reaction_id in available_reaction_ids():
 		var button := make_reaction_button(reaction_id, 60.0, _reaction_font)
 		if REACTION_STICKERS.has(reaction_id):
 			_reaction_sticker_icons[reaction_id] = button.get_node("StickerIcon")
@@ -1851,6 +1892,7 @@ func _build_reaction_ui() -> void:
 		image.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		image.visible = false
 		panel.add_child(image)
+		image.resized.connect(func(): image.pivot_offset = image.size * 0.5)
 		var label := Label.new()
 		label.set_anchors_preset(Control.PRESET_FULL_RECT)
 		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -1874,8 +1916,10 @@ func _layout_reaction_picker(ph: bool) -> void:
 	for button: Button in _reaction_grid.get_children():
 		if button.visible:
 			count += 1
-	var rows := maxi(1, ceili(float(count) / 3.0))
-	var grid_size := Vector2(cell * 3.0 + spacing * 2.0, cell * rows + spacing * (rows - 1))
+	_reaction_grid.columns = 4 if ph and count > 21 else 3
+	var columns := _reaction_grid.columns
+	var rows := maxi(1, ceili(float(count) / columns))
+	var grid_size := Vector2(cell * columns + spacing * (columns - 1), cell * rows + spacing * (rows - 1))
 	_reaction_grid.custom_minimum_size = grid_size
 	reaction_picker.custom_minimum_size = grid_size + Vector2(16.0, 16.0)
 	for button: Button in _reaction_grid.get_children():
@@ -1925,7 +1969,7 @@ func _place_reaction_displays() -> void:
 func _place_reaction_picker() -> void:
 	if reaction_picker == null or reaction_button == null:
 		return
-	var left_bound := (P_X if _ph else HUD_X) + _side
+	var left_bound := (_side if _ph and _reaction_grid.columns > 3 else (P_X if _ph else HUD_X) + _side)
 	var width := reaction_picker.size.x
 	var x := maxf(left_bound, reaction_button.position.x + reaction_button.size.x - width)
 	reaction_picker.position = Vector2(x, reaction_button.position.y - reaction_picker.size.y - 8.0)

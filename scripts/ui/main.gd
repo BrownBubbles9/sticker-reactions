@@ -931,7 +931,7 @@ func show_reaction_settings() -> void:
 	var emoji_font := SystemFont.new()
 	emoji_font.font_names = PackedStringArray(["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"])
 	var cell := maxf(72.0, Phone.TOUCH) if phone_layout else 100.0
-	for reaction_id: String in Board.REACTION_IDS:
+	for reaction_id: String in Board.available_reaction_ids():
 		var button := Board.make_reaction_button(reaction_id, cell, emoji_font)
 		var mark := WoodUI.label("", 22, Color.WHITE, 4)
 		mark.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT

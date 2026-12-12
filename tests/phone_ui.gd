@@ -28,8 +28,8 @@ class ReactionTestNet:
 var out_dir := "user://shots_phone"
 var phone := true
 var only: Array = []
-var _saved_disabled_reactions: Array = []
-var _had_disabled_reaction_setting := false
+var _saved_reactions: Array = []
+var _had_reaction_setting := false
 var main
 var fails := 0
 var shots := 0
@@ -50,12 +50,14 @@ func _initialize() -> void:
 		# A camera cutout at the left edge and a gesture bar at the bottom, as a phone held sideways.
 		var w := DisplayServer.window_get_size()
 		Phone.fake_insets = Vector4(roundf(w.x * 0.035), 0.0, 0.0, roundf(w.y * 0.03))
-	var settings := ConfigFile.new()
-	settings.load(Board.REACTION_SETTINGS_PATH)
-	_had_disabled_reaction_setting = settings.has_section_key("reactions", "disabled")
-	_saved_disabled_reactions = Board.disabled_reactions()
+	var cfg := ConfigFile.new()
+	cfg.load(Board.REACTION_SETTINGS_PATH)
+	_had_reaction_setting = cfg.has_section_key("reactions", "disabled")
+	_saved_reactions = Board.disabled_reactions()
 	if Board.save_disabled_reactions([]) != OK:
 		push_error("Could not prepare reaction settings for UI test.")
+		quit(1)
+		return
 	main = MainScene.instantiate()
 	main.phone_layout = phone
 	root.add_child(main)
@@ -374,24 +376,26 @@ func _run() -> void:
 		await _bot_reactions()
 	if _part("tables") or _part("sandbox"):
 		await _tables()
-	print("PHONE %s shots=%d fails=%d" % ["phone" if phone else "pc", shots, fails])
-	if _had_disabled_reaction_setting:
-		Board.save_disabled_reactions(_saved_disabled_reactions)
+	var restore := ConfigFile.new()
+	if restore.load(Board.REACTION_SETTINGS_PATH) != OK:
+		fails += 1
+		print("FAIL could not load reaction settings for restoration")
 	else:
-		var restore := ConfigFile.new()
-		if restore.load(Board.REACTION_SETTINGS_PATH) == OK:
+		if _had_reaction_setting:
+			restore.set_value("reactions", "disabled", _saved_reactions)
+		elif restore.has_section_key("reactions", "disabled"):
 			restore.erase_section_key("reactions", "disabled")
-			restore.save(Board.REACTION_SETTINGS_PATH)
+		if restore.save(Board.REACTION_SETTINGS_PATH) != OK:
+			fails += 1
+			print("FAIL could not restore reaction settings")
+	print("PHONE %s shots=%d fails=%d" % ["phone" if phone else "pc", shots, fails])
 	quit(1 if fails > 0 else 0)
 
 
 ## «Оформление ПК-версии» on a phone: the button, then the settings and the main menu in the PC
 ## layout at the phone's resolution (only the out-of-screen check), then back to the phone one.
 func _pc_look() -> void:
-	var saved_settings := ConfigFile.new()
-	saved_settings.load(main.SETTINGS_PATH)
-	var kept = saved_settings.get_value("ui", "pc_look", false) \
-		if saved_settings.has_section_key("ui", "pc_look") else null
+	var kept = main._load_setting("ui", "pc_look", null)
 	main.phone_device = true
 	main.show_settings()
 	await _wait(0.5)
@@ -826,13 +830,16 @@ func _reaction_checks(b: Control, test_tap := false) -> void:
 		print("OK   reaction_receive")
 
 	b._reaction_last_receive_ms = -1000000
-	b.net_receive({"t": "reaction", "id": "sticker_13b"})
-	if remote_view["label"].text != "😮":
+	b.net_receive({"t": "reaction", "id": "sticker_wave"})
+	await process_frame
+	var safe := (Phone.safe_window_rect() if phone else Rect2(Vector2.ZERO, Vector2(DisplayServer.window_get_size()))).grow(2.0)
+	var expected_image_size := Vector2(204, 204) if phone else Vector2(408, 408)
+	if remote_view["image"].size != expected_image_size or not safe.encloses(_px(remote_view["image"])):
 		fails += 1
-		problems["reaction_unknown"] = ["a reaction without a bundled asset was accepted"]
-		print("FAIL reaction_unknown")
+		problems["reaction_remote_size"] = ["the remote sticker has the wrong size or leaves the screen"]
+		print("FAIL reaction_remote_size: ", _px(remote_view["image"]), " safe=", safe)
 	else:
-		print("OK   reaction_unknown")
+		print("OK   reaction_remote_size")
 
 	b.net = null
 	b.ai_agent = RefCounted.new()
@@ -848,12 +855,14 @@ func _reaction_checks(b: Control, test_tap := false) -> void:
 	else:
 		print("OK   reaction_vs_bot")
 
-	if not b._reaction_sticker_icons.is_empty() or b._reaction_grid.get_child_count() != 5:
+	b._reaction_last_send_ms = -1000000
+	b._send_reaction("sticker_wave")
+	if not local_view["panel"].visible or not local_view["image"].visible or b._sticker_frames["sticker_wave"].size() != 24:
 		fails += 1
-		problems["reaction_picker_contents"] = ["the picker contains unsupported sticker entries"]
-		print("FAIL reaction_picker_contents")
+		problems["reaction_sticker"] = ["the animated sticker did not load for a bot match"]
+		print("FAIL reaction_sticker")
 	else:
-		print("OK   reaction_picker_contents")
+		print("OK   reaction_sticker")
 
 	if test_tap:
 		await _finger_tap(icon)
@@ -868,18 +877,25 @@ func _reaction_checks(b: Control, test_tap := false) -> void:
 	await _check("reaction_picker")
 	if test_tap:
 		b._reaction_last_send_ms = -1000000
-		await _finger_tap(b._reaction_grid.get_child(1))
-		if b.reaction_picker.visible or local_view["label"].text != "❤️":
+		await _finger_tap(b._reaction_sticker_icons["sticker_wave"])
+		if b.reaction_picker.visible or local_view["sticker"] != "sticker_wave":
 			fails += 1
-			problems["reaction_emoji_tap"] = ["an emoji could not be selected"]
-			print("FAIL reaction_emoji_tap")
+			problems["reaction_sticker_tap"] = ["the new sticker could not be selected"]
+			print("FAIL reaction_sticker_tap")
 		else:
-			print("OK   reaction_emoji_tap")
+			print("OK   reaction_sticker_tap")
+		if local_view["image"].size != expected_image_size or not safe.encloses(_px(local_view["image"])):
+			fails += 1
+			problems["reaction_sticker_bounds"] = ["the enlarged sticker leaves the safe screen area"]
+			print("FAIL reaction_sticker_bounds: ", _px(local_view["image"]), " safe=", safe)
+		else:
+			print("OK   reaction_sticker_bounds")
+		await _check("reaction_sticker_large")
 		b.net = fake
 		b.ai_agent = null
 		var missed: Array[String] = []
-		for i in b.REACTION_IDS.size():
-			var reaction_id: String = b.REACTION_IDS[i]
+		for i in b._reaction_grid.get_child_count():
+			var reaction_id: String = b._reaction_grid.get_child(i).get_meta("reaction_id")
 			var previous_sent := fake.sent.size()
 			b._reaction_last_send_ms = -1000000
 			b.reaction_picker.show()
@@ -895,6 +911,38 @@ func _reaction_checks(b: Control, test_tap := false) -> void:
 			print("FAIL reaction_all_buttons: ", missed)
 		else:
 			print("OK   reaction_all_buttons")
+		b.net = null
+		b.ai_agent = RefCounted.new()
+		b._reaction_last_send_ms = -1000000
+		b.reaction_picker.show()
+		b._place_reaction_picker()
+		await process_frame
+		await _finger_tap(b._reaction_sticker_icons["sticker_wave"])
+		if b.reaction_picker.visible or local_view["sticker"] != "sticker_wave":
+			fails += 1
+			problems["reaction_wave_tap"] = ["the waving sticker could not be selected"]
+			print("FAIL reaction_wave_tap")
+		else:
+			print("OK   reaction_wave_tap")
+		b.set_process(false)
+		b._tick_reactions(0.2)
+		await _check("reaction_wave")
+		b.set_process(true)
+		b._reaction_last_send_ms = -1000000
+		b.reaction_picker.show()
+		b._place_reaction_picker()
+		await process_frame
+		await _finger_tap(b._reaction_sticker_icons["sticker_scythe"])
+		if b.reaction_picker.visible or local_view["sticker"] != "sticker_scythe":
+			fails += 1
+			problems["reaction_scythe_tap"] = ["the scythe could not be selected"]
+			print("FAIL reaction_scythe_tap")
+		else:
+			print("OK   reaction_scythe_tap")
+		b.set_process(false)
+		b._tick_reactions(0.2)
+		await _check("reaction_scythe_swing")
+		b.set_process(true)
 	b.reaction_picker.hide()
 	for view: Dictionary in b._reaction_views.values():
 		view["panel"].hide()
@@ -948,7 +996,7 @@ func _reaction_settings_checks(board = null) -> void:
 		var icon := b.get_node_or_null("StickerIcon") as TextureRect
 		if icon != null and not Rect2(Vector2.ZERO, b.size).encloses(Rect2(icon.position, icon.size)):
 			errors.append("sticker icon leaves button: " + str(b.get_meta("reaction_id")))
-	for id in ["like", "love", "wow"]:
+	for id in ["like", "sticker_scythe", "sticker_wave"]:
 		if not buttons.has(id):
 			errors.append("missing " + id)
 			continue
